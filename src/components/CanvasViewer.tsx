@@ -526,7 +526,7 @@ export const CanvasViewer: React.FC = () => {
 
                     <canvas ref={canvasRef} className="relative z-10" />
                     <canvas ref={offscreenCanvasRef} className="hidden" />
-                    <canvas ref={cursorCanvasRef} className="absolute inset-0 z-50 pointer-events-none" />
+                    <canvas ref={cursorCanvasRef} className="absolute inset-50 z-50 pointer-events-none" />
                 </div>
 
                 {isProcessing && (
