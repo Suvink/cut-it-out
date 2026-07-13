@@ -14,14 +14,18 @@
  * limitations under the License.
  */
 
+import { useState } from 'react';
 import { ImageUploader } from './components/ImageUploader';
 import { CanvasViewer } from './components/CanvasViewer';
+import { BatchProcessor } from './components/BatchProcessor';
 import { useAppStore } from './store/useAppStore';
 import { useBackgroundRemoval } from './hooks/useBackgroundRemoval';
 import { Github } from 'lucide-react';
+import clsx from 'clsx';
 
 function App() {
   const originalImage = useAppStore((state) => state.originalImage);
+  const [mode, setMode] = useState<'single' | 'batch'>('single');
 
   // Initialize background removal hook
   useBackgroundRemoval();
@@ -52,7 +56,7 @@ function App() {
 
       <main className="max-w-7xl mx-auto px-4 py-8 min-h-[calc(100vh-8rem)]">
         {!originalImage ? (
-          <div className="max-w-2xl mx-auto space-y-12 pt-12">
+          <div className={clsx("mx-auto space-y-12 pt-12", mode === 'batch' ? "max-w-6xl" : "max-w-2xl")}>
             <div className="text-center space-y-4">
               <h1 className="text-4xl sm:text-5xl font-extrabold tracking-tight text-white">
                 Remove Backgrounds <br />
@@ -63,20 +67,47 @@ function App() {
               </p>
             </div>
 
-            <ImageUploader />
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-6 pt-8">
-              {[
-                { title: 'Privacy First', desc: 'Images never leave your device' },
-                { title: 'AI Powered', desc: 'State-of-the-art U2-Net model' },
-                { title: 'Free Forever', desc: 'Open source and no hidden costs' }
-              ].map((item, i) => (
-                <div key={i} className="text-center p-4 rounded-lg bg-zinc-900 border border-zinc-800 shadow-sm">
-                  <h3 className="font-semibold text-zinc-100 mb-1">{item.title}</h3>
-                  <p className="text-sm text-zinc-500">{item.desc}</p>
-                </div>
-              ))}
+            <div className="flex items-center justify-center gap-1 bg-zinc-900 border border-zinc-800 rounded-lg p-1 max-w-xs mx-auto">
+              <button
+                onClick={() => setMode('single')}
+                className={clsx(
+                  "flex-1 px-4 py-2 rounded-md text-sm font-medium transition-colors",
+                  mode === 'single' ? "bg-lime-500 text-black" : "text-zinc-400 hover:text-zinc-200"
+                )}
+              >
+                Single Image
+              </button>
+              <button
+                onClick={() => setMode('batch')}
+                className={clsx(
+                  "flex-1 px-4 py-2 rounded-md text-sm font-medium transition-colors",
+                  mode === 'batch' ? "bg-lime-500 text-black" : "text-zinc-400 hover:text-zinc-200"
+                )}
+              >
+                Batch (Multiple)
+              </button>
             </div>
+
+            {mode === 'single' ? (
+              <>
+                <ImageUploader />
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-6 pt-8">
+                  {[
+                    { title: 'Privacy First', desc: 'Images never leave your device' },
+                    { title: 'AI Powered', desc: 'State-of-the-art U2-Net model' },
+                    { title: 'Free Forever', desc: 'Open source and no hidden costs' }
+                  ].map((item, i) => (
+                    <div key={i} className="text-center p-4 rounded-lg bg-zinc-900 border border-zinc-800 shadow-sm">
+                      <h3 className="font-semibold text-zinc-100 mb-1">{item.title}</h3>
+                      <p className="text-sm text-zinc-500">{item.desc}</p>
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <BatchProcessor />
+            )}
           </div>
         ) : (
           <CanvasViewer />
