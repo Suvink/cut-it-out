@@ -16,7 +16,7 @@
 
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { useAppStore } from '../store/useAppStore';
-import { Loader2, Download, X, ZoomIn, ZoomOut, Minus, Plus, Undo, Redo } from 'lucide-react';
+import { Loader2, Download, X, ZoomIn, ZoomOut, Minus, Plus, Undo, Redo, Maximize } from 'lucide-react';
 import clsx from 'clsx';
 
 export const CanvasViewer: React.FC = () => {
@@ -49,9 +49,17 @@ export const CanvasViewer: React.FC = () => {
     const selectionCanvasRef = useRef<HTMLCanvasElement | null>(null); // New: For painting selection
     const containerRef = useRef<HTMLDivElement>(null);
 
-    const [isDragging, setIsDragging] = useState(false);
-    const [lastMousePos, setLastMousePos] = useState({ x: 0, y: 0 });
+    // Painting and panning are separate gestures - mixing them made mouse-up
+    // apply a selection even when the user only moved the view.
+    const [isPainting, setIsPainting] = useState(false);
+    const [isPanning, setIsPanning] = useState(false);
+    const [isSpaceDown, setIsSpaceDown] = useState(false);
     const [cursorPos, setCursorPos] = useState<{ x: number, y: number } | null>(null);
+
+    // Refs, not state: several mousemove events can fire before React re-renders,
+    // and a stale `pan` closure would drop part of the drag.
+    const panStartRef = useRef({ x: 0, y: 0 });
+    const mouseStartRef = useRef({ x: 0, y: 0 });
 
     // Load images
     const [imgObj, setImgObj] = useState<HTMLImageElement | null>(null);
@@ -151,19 +159,38 @@ export const CanvasViewer: React.FC = () => {
         ctx.drawImage(osc, 0, 0);
 
         // 3. Draw Selection Overlay (Top Layer)
-        if (sc && isDragging) {
+        if (sc && isPainting) {
             ctx.save();
             ctx.globalAlpha = 0.4;
             ctx.drawImage(sc, 0, 0);
             ctx.restore();
         }
 
-    }, [imgObj, brushMode, isDragging]);
+    }, [imgObj, brushMode, isPainting]);
 
     // Re-render when modes change or initial load completes
     useEffect(() => {
         render();
     }, [render]);
+
+    // Fit the image into the viewport. The canvas has no CSS size, so it renders
+    // at full pixel width - without this a large photo starts massively cropped.
+    const fitToView = useCallback(() => {
+        const container = containerRef.current;
+        if (!container || !imgObj) return;
+
+        const scale = Math.min(
+            container.clientWidth / imgObj.width,
+            container.clientHeight / imgObj.height,
+            1
+        );
+        setZoom(Math.max(scale, 0.05));
+        setPan({ x: 0, y: 0 });
+    }, [imgObj, setZoom, setPan]);
+
+    useEffect(() => {
+        fitToView();
+    }, [fitToView]);
 
     // Helper: Color Distance
     const colorDistance = (r1: number, g1: number, b1: number, r2: number, g2: number, b2: number) => {
@@ -285,22 +312,27 @@ export const CanvasViewer: React.FC = () => {
     useEffect(() => {
         const cursorCanvas = cursorCanvasRef.current;
         const canvas = canvasRef.current;
-        if (!cursorCanvas || !canvas || !cursorPos) return;
+        if (!cursorCanvas || !canvas) return;
 
         const ctx = cursorCanvas.getContext('2d');
         if (!ctx) return;
 
         // Set cursor canvas dimensions to match main canvas
-        cursorCanvas.width = canvas.width;
-        cursorCanvas.height = canvas.height;
+        if (cursorCanvas.width !== canvas.width) cursorCanvas.width = canvas.width;
+        if (cursorCanvas.height !== canvas.height) cursorCanvas.height = canvas.height;
         ctx.clearRect(0, 0, cursorCanvas.width, cursorCanvas.height);
 
-        // Draw Brush Cursor
-        const rect = canvas.getBoundingClientRect();
+        // Nothing to draw once the pointer leaves, or while panning the view.
+        if (!cursorPos || isPanning) return;
+
+        // Measure the cursor canvas itself. Measuring the main canvas instead put
+        // the ring in a different coordinate space than the pixels being erased.
+        const rect = cursorCanvas.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) return;
 
         // Map screen cursor pos to canvas coords
-        const x = (cursorPos.x - rect.left) * (canvas.width / rect.width);
-        const y = (cursorPos.y - rect.top) * (canvas.height / rect.height);
+        const x = (cursorPos.x - rect.left) * (cursorCanvas.width / rect.width);
+        const y = (cursorPos.y - rect.top) * (cursorCanvas.height / rect.height);
 
         ctx.beginPath();
         ctx.arc(x, y, brushSize / 2, 0, Math.PI * 2);
@@ -316,7 +348,7 @@ export const CanvasViewer: React.FC = () => {
         ctx.lineTo(x, y + 5 / zoom);
         ctx.stroke();
 
-    }, [cursorPos, brushSize, brushMode, zoom]);
+    }, [cursorPos, brushSize, brushMode, zoom, isPanning, imgObj]);
 
     // Keyboard Shortcuts
     useEffect(() => {
@@ -335,29 +367,64 @@ export const CanvasViewer: React.FC = () => {
                 } else {
                     undo();
                 }
+            } else if (e.key === '0') {
+                fitToView();
+            } else if (e.code === 'Space') {
+                // Hold space to pan, as in every other image editor.
+                e.preventDefault();
+                setIsSpaceDown(true);
             }
         };
 
-        window.addEventListener('keydown', handleKeyDown);
-        return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [brushSize, setBrushSize, setBrushMode, undo, redo]);
+        const handleKeyUp = (e: KeyboardEvent) => {
+            if (e.code === 'Space') setIsSpaceDown(false);
+        };
 
-    // Handle Zoom
-    const handleWheel = (e: React.WheelEvent) => {
-        if (e.ctrlKey || e.metaKey) {
+        window.addEventListener('keydown', handleKeyDown);
+        window.addEventListener('keyup', handleKeyUp);
+        return () => {
+            window.removeEventListener('keydown', handleKeyDown);
+            window.removeEventListener('keyup', handleKeyUp);
+        };
+    }, [brushSize, setBrushSize, setBrushMode, undo, redo, fitToView]);
+
+    // Wheel: pinch/ctrl to zoom, plain two-finger scroll to pan. Registered
+    // natively because React's synthetic wheel listener is passive and cannot
+    // preventDefault the browser's own page zoom.
+    useEffect(() => {
+        const container = containerRef.current;
+        if (!container) return;
+
+        const onWheel = (e: WheelEvent) => {
             e.preventDefault();
-            const delta = e.deltaY > 0 ? 0.9 : 1.1;
-            const newZoom = Math.min(Math.max(zoom * delta, 0.1), 5);
-            setZoom(newZoom);
-        }
+
+            if (e.ctrlKey || e.metaKey) {
+                const delta = e.deltaY > 0 ? 0.9 : 1.1;
+                const { zoom: currentZoom } = useAppStore.getState();
+                setZoom(Math.min(Math.max(currentZoom * delta, 0.05), 5));
+            } else {
+                const { pan: currentPan } = useAppStore.getState();
+                setPan({ x: currentPan.x - e.deltaX, y: currentPan.y - e.deltaY });
+            }
+        };
+
+        container.addEventListener('wheel', onWheel, { passive: false });
+        return () => container.removeEventListener('wheel', onWheel);
+    }, [setZoom, setPan]);
+
+    const startPan = (e: React.MouseEvent) => {
+        setIsPanning(true);
+        mouseStartRef.current = { x: e.clientX, y: e.clientY };
+        panStartRef.current = { ...pan };
     };
 
     const handleMouseDown = (e: React.MouseEvent) => {
-        if (e.button === 1 || (e.button === 0 && e.altKey)) {
-            setIsDragging(true);
-            setLastMousePos({ x: e.clientX, y: e.clientY });
+        // Middle click, right click, alt+click or space+click all pan the view.
+        if (e.button === 1 || e.button === 2 || (e.button === 0 && (e.altKey || isSpaceDown))) {
+            e.preventDefault();
+            startPan(e);
         } else if (e.button === 0) {
-            setIsDragging(true);
+            setIsPainting(true);
             paintSelection(e);
         }
     };
@@ -365,23 +432,28 @@ export const CanvasViewer: React.FC = () => {
     const handleMouseMove = (e: React.MouseEvent) => {
         setCursorPos({ x: e.clientX, y: e.clientY });
 
-        if (!isDragging) return;
-
-        if (e.buttons === 4 || (e.buttons === 1 && e.altKey)) {
-            const dx = e.clientX - lastMousePos.x;
-            const dy = e.clientY - lastMousePos.y;
-            setPan({ x: pan.x + dx, y: pan.y + dy });
-            setLastMousePos({ x: e.clientX, y: e.clientY });
-        } else if (e.buttons === 1) {
+        if (isPanning) {
+            // Offset from the drag origin, so a dropped event cannot accumulate error.
+            setPan({
+                x: panStartRef.current.x + (e.clientX - mouseStartRef.current.x),
+                y: panStartRef.current.y + (e.clientY - mouseStartRef.current.y),
+            });
+        } else if (isPainting && e.buttons === 1) {
             paintSelection(e);
         }
     };
 
     const handleMouseUp = () => {
-        if (isDragging) {
+        if (isPainting) {
             applySmartSelection();
         }
-        setIsDragging(false);
+        setIsPainting(false);
+        setIsPanning(false);
+    };
+
+    const handleMouseLeave = () => {
+        setCursorPos(null);
+        handleMouseUp();
     };
 
     // GitHub Star Toast Logic
@@ -479,12 +551,15 @@ export const CanvasViewer: React.FC = () => {
                     <div className="h-6 w-px bg-zinc-800 mx-2" />
 
                     <div className="flex items-center gap-1 bg-zinc-950 p-1 rounded-lg border border-zinc-800">
-                        <button onClick={() => setZoom(Math.max(zoom - 0.1, 0.1))} className="p-1.5 text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800 rounded-md transition-all">
+                        <button onClick={() => setZoom(Math.max(zoom - 0.1, 0.05))} className="p-1.5 text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800 rounded-md transition-all" title="Zoom out">
                             <ZoomOut className="w-4 h-4" />
                         </button>
                         <span className="w-12 text-center font-mono text-xs text-zinc-400">{Math.round(zoom * 100)}%</span>
-                        <button onClick={() => setZoom(Math.min(zoom + 0.1, 5))} className="p-1.5 text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800 rounded-md transition-all">
+                        <button onClick={() => setZoom(Math.min(zoom + 0.1, 5))} className="p-1.5 text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800 rounded-md transition-all" title="Zoom in">
                             <ZoomIn className="w-4 h-4" />
+                        </button>
+                        <button onClick={fitToView} className="p-1.5 text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800 rounded-md transition-all" title="Fit to view (0)">
+                            <Maximize className="w-4 h-4" />
                         </button>
                     </div>
                 </div>
@@ -493,19 +568,23 @@ export const CanvasViewer: React.FC = () => {
             {/* Canvas Container */}
             <div
                 ref={containerRef}
-                className="relative w-full h-[65vh] bg-zinc-900/50 rounded-xl overflow-hidden shadow-inner border border-zinc-800 cursor-none"
-                onWheel={handleWheel}
+                className={clsx(
+                    "relative w-full h-[65vh] bg-zinc-900/50 rounded-xl overflow-hidden shadow-inner border border-zinc-800",
+                    isPanning ? "cursor-grabbing" : isSpaceDown ? "cursor-grab" : "cursor-none"
+                )}
                 onMouseDown={handleMouseDown}
                 onMouseMove={handleMouseMove}
                 onMouseUp={handleMouseUp}
-                onMouseLeave={handleMouseUp}
+                onMouseLeave={handleMouseLeave}
                 onContextMenu={(e) => e.preventDefault()}
             >
                 <div
                     style={{
-                        transform: `scale(${zoom}) translate(${pan.x}px, ${pan.y}px)`,
+                        // translate before scale: CSS applies transforms right to
+                        // left, so the old order multiplied the pan by the zoom.
+                        transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
                         transformOrigin: 'center',
-                        transition: isDragging ? 'none' : 'transform 0.1s ease-out'
+                        transition: (isPanning || isPainting) ? 'none' : 'transform 0.1s ease-out'
                     }}
                     className="w-full h-full flex items-center justify-center"
                 >
@@ -524,9 +603,15 @@ export const CanvasViewer: React.FC = () => {
                         }}
                     />
 
-                    <canvas ref={canvasRef} className="relative z-10" />
-                    <canvas ref={offscreenCanvasRef} className="hidden" />
-                    <canvas ref={cursorCanvasRef} className="absolute inset-0 z-50 pointer-events-none" />
+                    {/* The cursor overlay must share the image canvas's box exactly,
+                        otherwise the brush ring drifts away from the erased pixels. */}
+                    <div className="relative z-10 flex-none leading-none">
+                        <canvas ref={canvasRef} className="block max-w-none" />
+                        <canvas
+                            ref={cursorCanvasRef}
+                            className="absolute top-0 left-0 w-full h-full z-50 pointer-events-none"
+                        />
+                    </div>
                 </div>
 
                 {isProcessing && (
@@ -545,6 +630,10 @@ export const CanvasViewer: React.FC = () => {
                 >
                     Start Over
                 </button>
+
+                <p className="hidden md:block text-xs text-zinc-600">
+                    Scroll to pan · Space or right-drag to pan · ⌘/Ctrl+scroll to zoom · 0 to fit
+                </p>
 
                 <button
                     onClick={handleDownload}
